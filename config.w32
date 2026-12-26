@@ -1,7 +1,16 @@
 ARG_ENABLE("packetbatch", "Enable packetbatch support", "no");
 
 if (PHP_PACKETBATCH != "no") {
-	CHECK_LIB("libcrypto.lib", "packetbatch", PHP_PACKETBATCH);
-	CHECK_LIB("deflate.lib;libdeflate.lib", "packetbatch", PHP_PACKETBATCH);
-	EXTENSION("packetbatch", "packetbatch.cpp", PHP_PACKETBATCH_SHARED, "/std:c++17 /permissive- /EHsc");
+	if (
+		ADD_EXTENSION_DEP("packetbatch", "openssl") &&
+		CHECK_HEADER_ADD_INCLUDE("libdeflate.h", "CFLAGS_PACKETBATCH", PHP_PACKETBATCH + ";" + configure_module_dirname) &&
+		CHECK_HEADER_ADD_INCLUDE("openssl/evp.h", "CFLAGS_PACKETBATCH", PHP_PACKETBATCH + ";" + configure_module_dirname) &&
+		(CHECK_LIB("libcrypto.lib", "packetbatch", PHP_PACKETBATCH) || CHECK_LIB("libeay32.lib", "packetbatch", PHP_PACKETBATCH)) &&
+		(CHECK_LIB("deflate.lib", "packetbatch", PHP_PACKETBATCH) || CHECK_LIB("deflatestatic.lib", "packetbatch", PHP_PACKETBATCH) || CHECK_LIB("libdeflate.lib", "packetbatch", PHP_PACKETBATCH))
+	) {
+		AC_DEFINE("HAVE_PACKETBATCH", 1, "packetbatch support enabled");
+		EXTENSION("packetbatch", "packetbatch.cpp", PHP_PACKETBATCH_SHARED, "/std:c++17 /permissive- /EHsc");
+	} else {
+		WARNING("packetbatch not enabled; libraries and headers not found");
+	}
 }
