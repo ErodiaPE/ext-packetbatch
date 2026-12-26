@@ -1,0 +1,420 @@
+// Frames, compresses and encrypts the outgoing packets of many Minecraft: Bedrock sessions in one call.
+#ifdef HAVE_CONFIG_H
+#include "config.h"
+#endif
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <exception>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include <libdeflate.h>
+#include <openssl/evp.h>
+
+extern "C" {
+#include "php.h"
+#include "ext/standard/info.h"
+#include "zend_exceptions.h"
+}
+#include "php_packetbatch.h"
+
+#undef min // defined by the Windows headers
+#undef max
+
+namespace {
+
+constexpr char TYPE_ZLIB = '\x00';
+constexpr char TYPE_NONE = '\xff';
+constexpr size_t KEY_BYTES = 32;
+constexpr size_t IV_BYTES = 16;
+constexpr size_t CHECKSUM_BYTES = 8;
+constexpr size_t BYTES_PER_THREAD = 48 * 1024; // below this, starting a thread costs more than it saves
+constexpr size_t MAX_THREADS = 4;
+
+template <auto Free>
+struct Deleter {
+	template <typename T>
+	void operator()(T *value) const { Free(value); }
+};
+using CipherContext = std::unique_ptr<EVP_CIPHER_CTX, Deleter<EVP_CIPHER_CTX_free>>;
+using DigestContext = std::unique_ptr<EVP_MD_CTX, Deleter<EVP_MD_CTX_free>>;
+using CompressorPointer = std::unique_ptr<libdeflate_compressor, Deleter<libdeflate_free_compressor>>;
+
+// AES-256-CTR followed by a truncated SHA-256 of counter, payload and key, as in pocketmine's EncryptionContext.
+struct Encryptor {
+	CipherContext cipher{EVP_CIPHER_CTX_new()};
+	DigestContext digest{EVP_MD_CTX_new()};
+	unsigned char key[KEY_BYTES];
+	uint64_t counter = 0;
+
+	Encryptor(const char *keyBytes, const char *iv) {
+		std::memcpy(key, keyBytes, KEY_BYTES);
+		if (!cipher || !digest || EVP_EncryptInit_ex(cipher.get(), EVP_aes_256_ctr(), nullptr, key, reinterpret_cast<const unsigned char *>(iv)) != 1) {
+			throw std::runtime_error("Failed to initialise AES-256-CTR");
+		}
+	}
+
+	// Does not use the PHP runtime, so that it can run on any thread.
+	std::string encrypt(const char *payload, size_t length) {
+		if (length > INT32_MAX - CHECKSUM_BYTES) {
+			throw std::length_error("Payload is too large to encrypt");
+		}
+		unsigned char prefix[8];
+		for (int i = 0; i < 8; ++i) {
+			prefix[i] = static_cast<unsigned char>(counter >> (i * 8));
+		}
+		unsigned char hash[EVP_MAX_MD_SIZE];
+		if (EVP_DigestInit_ex(digest.get(), EVP_sha256(), nullptr) != 1 ||
+			EVP_DigestUpdate(digest.get(), prefix, sizeof(prefix)) != 1 ||
+			EVP_DigestUpdate(digest.get(), payload, length) != 1 ||
+			EVP_DigestUpdate(digest.get(), key, KEY_BYTES) != 1 ||
+			EVP_DigestFinal_ex(digest.get(), hash, nullptr) != 1) {
+			throw std::runtime_error("SHA-256 failed");
+		}
+		std::string result(length + CHECKSUM_BYTES, '\0');
+		auto *out = reinterpret_cast<unsigned char *>(&result[0]);
+		int first = 0, second = 0;
+		if (EVP_EncryptUpdate(cipher.get(), out, &first, reinterpret_cast<const unsigned char *>(payload), static_cast<int>(length)) != 1 ||
+			EVP_EncryptUpdate(cipher.get(), out + first, &second, hash, CHECKSUM_BYTES) != 1) {
+			throw std::runtime_error("AES-256-CTR failed");
+		}
+		++counter;
+		return result;
+	}
+};
+
+struct EncryptorObject {
+	Encryptor *encryptor;
+	zend_object std;
+};
+
+zend_class_entry *encryptorClass;
+zend_object_handlers encryptorHandlers;
+
+inline EncryptorObject *fromObject(zend_object *object) {
+	return reinterpret_cast<EncryptorObject *>(reinterpret_cast<char *>(object) - XtOffsetOf(EncryptorObject, std));
+}
+
+zend_object *createEncryptor(zend_class_entry *type) {
+	auto *object = static_cast<EncryptorObject *>(zend_object_alloc(sizeof(EncryptorObject), type));
+	object->encryptor = nullptr;
+	zend_object_std_init(&object->std, type);
+	object_properties_init(&object->std, type);
+	object->std.handlers = &encryptorHandlers;
+	return &object->std;
+}
+
+void freeEncryptor(zend_object *object) {
+	delete fromObject(object)->encryptor;
+	zend_object_std_dtor(object);
+}
+
+// Appends the packets with their varint length prefixes, as PacketBatch::encodeRaw() does.
+void frame(std::string &out, const std::vector<zend_string *> &packets) {
+	out.clear();
+	for (const zend_string *packet : packets) {
+		size_t length = ZSTR_LEN(packet);
+		while (length >= 0x80) {
+			out.push_back(static_cast<char>(length | 0x80));
+			length >>= 7;
+		}
+		out.push_back(static_cast<char>(length));
+		out.append(ZSTR_VAL(packet), ZSTR_LEN(packet));
+	}
+}
+
+struct PacketListHash {
+	size_t operator()(const std::vector<zend_string *> &packets) const {
+		size_t hash = packets.size();
+		for (const zend_string *packet : packets) {
+			hash = (hash ^ (reinterpret_cast<uintptr_t>(packet) >> 4)) * static_cast<size_t>(0x9e3779b97f4a7c15ULL);
+		}
+		return hash;
+	}
+};
+
+struct Batch {
+	zend_ulong index;
+	zend_string *key;
+	std::vector<zend_string *> packets;
+	Encryptor *encryptor;
+	std::string result;
+};
+
+// Sessions which received the same packets share one compressed payload.
+using Job = std::vector<Batch *>;
+
+class Encoder {
+public:
+	Encoder(std::vector<Job> &jobs, int level, bool neverCompress, zend_long threshold) :
+		jobs(jobs), level(level), neverCompress(neverCompress), threshold(threshold) {}
+
+	void run(size_t threadCount) {
+		std::vector<std::thread> threads;
+		threads.reserve(threadCount);
+		try {
+			while (threads.size() + 1 < threadCount) {
+				threads.emplace_back([this] { work(); });
+			}
+		} catch (const std::system_error &) {
+			// No thread available. The current threads do all the work.
+		}
+		work();
+		for (std::thread &thread : threads) {
+			thread.join();
+		}
+		if (error) {
+			std::rethrow_exception(error);
+		}
+	}
+
+private:
+	std::vector<Job> &jobs;
+	const int level;
+	const bool neverCompress;
+	const zend_long threshold;
+	std::atomic<size_t> next{0};
+	std::mutex errorMutex;
+	std::exception_ptr error;
+
+	void work() {
+		try {
+			CompressorPointer compressor;
+			std::string raw, payload;
+			for (size_t i = next++; i < jobs.size(); i = next++) {
+				frame(raw, jobs[i].front()->packets);
+				if (neverCompress || static_cast<zend_long>(raw.size()) < threshold) {
+					payload.assign(1, TYPE_NONE);
+					payload.append(raw);
+				} else {
+					if (!compressor) {
+						compressor.reset(libdeflate_alloc_compressor(level));
+						if (!compressor) {
+							throw std::bad_alloc();
+						}
+					}
+					payload.resize(1 + libdeflate_deflate_compress_bound(compressor.get(), raw.size()));
+					payload[0] = TYPE_ZLIB;
+					const size_t size = libdeflate_deflate_compress(compressor.get(), raw.data(), raw.size(), &payload[1], payload.size() - 1);
+					if (size == 0) {
+						throw std::runtime_error("Compression failed");
+					}
+					payload.resize(size + 1);
+				}
+				for (Batch *batch : jobs[i]) {
+					batch->result = batch->encryptor != nullptr ? batch->encryptor->encrypt(payload.data(), payload.size()) : payload;
+				}
+			}
+		} catch (...) {
+			const std::lock_guard<std::mutex> lock(errorMutex);
+			error = std::current_exception();
+		}
+	}
+};
+
+} // namespace
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_encryptor_construct, 0, 0, 2)
+	ZEND_ARG_TYPE_INFO(0, key, IS_STRING, 0)
+	ZEND_ARG_TYPE_INFO(0, iv, IS_STRING, 0)
+ZEND_END_ARG_INFO()
+
+PHP_METHOD(PacketBatchEncryptor, __construct) {
+	zend_string *key, *iv;
+	ZEND_PARSE_PARAMETERS_START(2, 2)
+		Z_PARAM_STR(key)
+		Z_PARAM_STR(iv)
+	ZEND_PARSE_PARAMETERS_END();
+	if (ZSTR_LEN(key) != KEY_BYTES) {
+		zend_argument_value_error(1, "must be exactly 32 bytes long");
+		RETURN_THROWS();
+	}
+	if (ZSTR_LEN(iv) != IV_BYTES) {
+		zend_argument_value_error(2, "must be exactly 16 bytes long");
+		RETURN_THROWS();
+	}
+	EncryptorObject *object = fromObject(Z_OBJ_P(ZEND_THIS));
+	if (object->encryptor != nullptr) {
+		zend_throw_error(nullptr, "PacketBatchEncryptor is already initialised");
+		RETURN_THROWS();
+	}
+	try {
+		object->encryptor = new Encryptor(ZSTR_VAL(key), ZSTR_VAL(iv));
+	} catch (const std::exception &e) {
+		zend_throw_error(nullptr, "%s", e.what());
+	}
+}
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_encryptor_encrypt, 0, 1, IS_STRING, 0)
+	ZEND_ARG_TYPE_INFO(0, payload, IS_STRING, 0)
+ZEND_END_ARG_INFO()
+
+PHP_METHOD(PacketBatchEncryptor, encrypt) {
+	zend_string *payload;
+	ZEND_PARSE_PARAMETERS_START(1, 1)
+		Z_PARAM_STR(payload)
+	ZEND_PARSE_PARAMETERS_END();
+	Encryptor *encryptor = fromObject(Z_OBJ_P(ZEND_THIS))->encryptor;
+	if (encryptor == nullptr) {
+		zend_throw_error(nullptr, "PacketBatchEncryptor is not initialised");
+		RETURN_THROWS();
+	}
+	try {
+		const std::string result = encryptor->encrypt(ZSTR_VAL(payload), ZSTR_LEN(payload));
+		RETVAL_STRINGL(result.data(), result.size());
+	} catch (const std::exception &e) {
+		zend_throw_error(nullptr, "%s", e.what());
+		RETURN_THROWS();
+	}
+}
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_packetbatch_encode, 0, 4, IS_ARRAY, 0)
+	ZEND_ARG_TYPE_INFO(0, batches, IS_ARRAY, 0)
+	ZEND_ARG_TYPE_INFO(0, encryptors, IS_ARRAY, 0)
+	ZEND_ARG_TYPE_INFO(0, level, IS_LONG, 0)
+	ZEND_ARG_TYPE_INFO(0, threshold, IS_LONG, 1)
+ZEND_END_ARG_INFO()
+
+PHP_FUNCTION(packetbatch_encode) {
+	HashTable *batches, *encryptors;
+	zend_long level, threshold;
+	bool neverCompress;
+	ZEND_PARSE_PARAMETERS_START(4, 4)
+		Z_PARAM_ARRAY_HT(batches)
+		Z_PARAM_ARRAY_HT(encryptors)
+		Z_PARAM_LONG(level)
+		Z_PARAM_LONG_OR_NULL(threshold, neverCompress)
+	ZEND_PARSE_PARAMETERS_END();
+	if (level < 0 || level > 12) {
+		zend_argument_value_error(3, "must be between 0 and 12");
+		RETURN_THROWS();
+	}
+
+	array_init_size(return_value, zend_hash_num_elements(batches));
+	try {
+		// Check every argument first. Encryption changes the state of a session, so it must not stop halfway.
+		std::vector<Batch> work;
+		work.reserve(zend_hash_num_elements(batches));
+		std::unordered_set<Encryptor *> usedEncryptors;
+		zend_ulong index;
+		zend_string *key;
+		zval *value;
+		ZEND_HASH_FOREACH_KEY_VAL(batches, index, key, value) {
+			ZVAL_DEREF(value);
+			if (Z_TYPE_P(value) != IS_ARRAY) {
+				throw std::invalid_argument("Each batch must be an array of packet buffers");
+			}
+			Batch batch{index, key, {}, nullptr, {}};
+			batch.packets.reserve(zend_hash_num_elements(Z_ARRVAL_P(value)));
+			zval *packet;
+			ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(value), packet) {
+				ZVAL_DEREF(packet);
+				if (Z_TYPE_P(packet) != IS_STRING) {
+					throw std::invalid_argument("Packet buffers must be strings");
+				}
+				batch.packets.push_back(Z_STR_P(packet));
+			} ZEND_HASH_FOREACH_END();
+			zval *encryptor = key != nullptr ? zend_hash_find_deref(encryptors, key) : zend_hash_index_find_deref(encryptors, index);
+			if (encryptor != nullptr && Z_TYPE_P(encryptor) != IS_NULL) {
+				if (Z_TYPE_P(encryptor) != IS_OBJECT || Z_OBJCE_P(encryptor) != encryptorClass || fromObject(Z_OBJ_P(encryptor))->encryptor == nullptr) {
+					throw std::invalid_argument("Encryptors must be initialised PacketBatchEncryptor objects or null");
+				}
+				batch.encryptor = fromObject(Z_OBJ_P(encryptor))->encryptor;
+				if (!usedEncryptors.insert(batch.encryptor).second) {
+					throw std::invalid_argument("An encryptor cannot be used by more than one batch");
+				}
+			}
+			work.push_back(std::move(batch));
+		} ZEND_HASH_FOREACH_END();
+
+		std::vector<Job> jobs;
+		std::unordered_map<std::vector<zend_string *>, size_t, PacketListHash> jobIndexes;
+		size_t bytes = 0;
+		for (Batch &batch : work) {
+			const auto inserted = jobIndexes.emplace(batch.packets, jobs.size());
+			if (inserted.second) {
+				jobs.emplace_back();
+				for (const zend_string *packet : batch.packets) {
+					bytes += ZSTR_LEN(packet);
+				}
+			}
+			jobs[inserted.first->second].push_back(&batch);
+		}
+		const size_t threads = std::min({MAX_THREADS, jobs.size(), bytes / BYTES_PER_THREAD + 1, static_cast<size_t>(std::max(1u, std::thread::hardware_concurrency()))});
+		Encoder(jobs, static_cast<int>(level), neverCompress, threshold).run(threads);
+
+		for (const Batch &batch : work) {
+			zval result;
+			ZVAL_STRINGL(&result, batch.result.data(), batch.result.size());
+			if (batch.key != nullptr) {
+				zend_hash_update(Z_ARRVAL_P(return_value), batch.key, &result);
+			} else {
+				zend_hash_index_update(Z_ARRVAL_P(return_value), batch.index, &result);
+			}
+		}
+	} catch (const std::invalid_argument &e) {
+		zend_value_error("%s", e.what());
+		RETURN_THROWS();
+	} catch (const std::exception &e) {
+		zend_throw_error(nullptr, "%s", e.what());
+		RETURN_THROWS();
+	}
+}
+
+static const zend_function_entry encryptor_methods[] = {
+	PHP_ME(PacketBatchEncryptor, __construct, arginfo_encryptor_construct, ZEND_ACC_PUBLIC)
+	PHP_ME(PacketBatchEncryptor, encrypt, arginfo_encryptor_encrypt, ZEND_ACC_PUBLIC)
+	PHP_FE_END
+};
+
+static const zend_function_entry packetbatch_functions[] = {
+	PHP_FE(packetbatch_encode, arginfo_packetbatch_encode)
+	PHP_FE_END
+};
+
+PHP_MINIT_FUNCTION(packetbatch) {
+	zend_class_entry ce;
+	INIT_CLASS_ENTRY(ce, "PacketBatchEncryptor", encryptor_methods);
+	encryptorClass = zend_register_internal_class(&ce);
+	encryptorClass->ce_flags |= ZEND_ACC_FINAL | ZEND_ACC_NO_DYNAMIC_PROPERTIES | ZEND_ACC_NOT_SERIALIZABLE;
+	encryptorClass->create_object = createEncryptor;
+	std::memcpy(&encryptorHandlers, zend_get_std_object_handlers(), sizeof(zend_object_handlers));
+	encryptorHandlers.offset = XtOffsetOf(EncryptorObject, std);
+	encryptorHandlers.free_obj = freeEncryptor;
+	encryptorHandlers.clone_obj = nullptr; // two streams with the same key and counter would leak plaintext
+	return SUCCESS;
+}
+
+PHP_MINFO_FUNCTION(packetbatch) {
+	php_info_print_table_start();
+	php_info_print_table_row(2, "packetbatch support", "enabled");
+	php_info_print_table_row(2, "Version", PHP_PACKETBATCH_VERSION);
+	php_info_print_table_end();
+}
+
+zend_module_entry packetbatch_module_entry = {
+	STANDARD_MODULE_HEADER,
+	"packetbatch",
+	packetbatch_functions,
+	PHP_MINIT(packetbatch),
+	nullptr, nullptr, nullptr,
+	PHP_MINFO(packetbatch),
+	PHP_PACKETBATCH_VERSION,
+	STANDARD_MODULE_PROPERTIES
+};
+
+#ifdef COMPILE_DL_PACKETBATCH
+extern "C" {
+ZEND_GET_MODULE(packetbatch)
+}
+#endif

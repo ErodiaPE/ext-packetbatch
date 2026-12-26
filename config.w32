@@ -1,0 +1,7 @@
+ARG_ENABLE("packetbatch", "Enable packetbatch support", "no");
+
+if (PHP_PACKETBATCH != "no") {
+	CHECK_LIB("libcrypto.lib", "packetbatch", PHP_PACKETBATCH);
+	CHECK_LIB("deflate.lib;libdeflate.lib", "packetbatch", PHP_PACKETBATCH);
+	EXTENSION("packetbatch", "packetbatch.cpp", PHP_PACKETBATCH_SHARED, "/std:c++17 /permissive- /EHsc");
+}
