@@ -155,8 +155,17 @@ void frame(std::string &out, const std::vector<zend_string *> &packets) {
 	}
 }
 
+using PacketList = std::vector<zend_string *>;
+
+struct PacketListEqual {
+	bool operator()(const PacketList *left, const PacketList *right) const {
+		return *left == *right;
+	}
+};
+
 struct PacketListHash {
-	size_t operator()(const std::vector<zend_string *> &packets) const {
+	size_t operator()(const PacketList *key) const {
+		const auto &packets = *key;
 		size_t hash = packets.size();
 		for (const zend_string *packet : packets) {
 			hash = (hash ^ (reinterpret_cast<uintptr_t>(packet) >> 4)) * static_cast<size_t>(0x9e3779b97f4a7c15ULL);
@@ -168,7 +177,7 @@ struct PacketListHash {
 struct Batch {
 	zend_ulong index;
 	zend_string *key;
-	std::vector<zend_string *> packets;
+	PacketList packets;
 	Encryptor *encryptor;
 	std::string result;
 	size_t jobIndex = 0;
@@ -257,13 +266,13 @@ public:
 	Encoder(std::vector<Job> &jobs, std::vector<Batch> &batches, int level, bool neverCompress, zend_long threshold) :
 		jobs(jobs), batches(batches), level(level), neverCompress(neverCompress), threshold(threshold) {}
 
-	void run(size_t threadCount, bool encrypt) {
+	void run(size_t threadCount, size_t encryptedCount) {
 		// Phase 1: frame, compress and validate payload sizes before mutating any encryptor state.
 		runPhase(threadCount, &Encoder::compressWork);
 		if (error) {
 			std::rethrow_exception(error);
 		}
-		if (!encrypt) {
+		if (encryptedCount == 0) {
 			return;
 		}
 		// Shared payloads still have one independent cipher per recipient.
@@ -273,7 +282,7 @@ public:
 				bytes += jobs[batch.jobIndex].payload.size();
 			}
 		}
-		runPhase(workerCount(batches.size(), bytes), &Encoder::encryptWork);
+		runPhase(workerCount(encryptedCount, bytes), &Encoder::encryptWork);
 		if (error) {
 			std::rethrow_exception(error);
 		}
@@ -466,6 +475,7 @@ PHP_FUNCTION(packetbatch_encode) {
 		std::vector<Batch> work;
 		work.reserve(zend_hash_num_elements(batches));
 		std::unordered_set<Encryptor *> usedEncryptors;
+		usedEncryptors.reserve(std::min(zend_hash_num_elements(batches), zend_hash_num_elements(encryptors)));
 		zend_ulong index;
 		zend_string *key;
 		zval *value;
@@ -498,10 +508,12 @@ PHP_FUNCTION(packetbatch_encode) {
 		} ZEND_HASH_FOREACH_END();
 
 		std::vector<Job> jobs;
-		std::unordered_map<std::vector<zend_string *>, size_t, PacketListHash> jobIndexes;
+		// All batches are now in their final locations. Borrow packet lists until indexing is complete.
+		std::unordered_map<const PacketList *, size_t, PacketListHash, PacketListEqual> jobIndexes;
+		jobIndexes.reserve(work.size());
 		size_t bytes = 0;
 		for (Batch &batch : work) {
-			const auto inserted = jobIndexes.emplace(batch.packets, jobs.size());
+			const auto inserted = jobIndexes.try_emplace(&batch.packets, jobs.size());
 			if (inserted.second) {
 				jobs.emplace_back();
 				for (const zend_string *packet : batch.packets) {
@@ -519,7 +531,7 @@ PHP_FUNCTION(packetbatch_encode) {
 			pool = new Pool();
 		}
 		const size_t threads = neverCompress ? 1 : workerCount(jobs.size(), bytes);
-		Encoder(jobs, work, static_cast<int>(level), neverCompress, threshold).run(threads, !usedEncryptors.empty());
+		Encoder(jobs, work, static_cast<int>(level), neverCompress, threshold).run(threads, usedEncryptors.size());
 
 		array_init_size(return_value, zend_hash_num_elements(batches));
 		for (const Batch &batch : work) {
