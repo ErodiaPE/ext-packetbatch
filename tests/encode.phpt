@@ -29,8 +29,12 @@ for($i = 0; $i < 60; ++$i){
 	$keys["s$i"] = str_pad("key$i", 32, "-");
 	$encryptors["s$i"] = $i % 10 === 0 ? null : new PacketBatchEncryptor($keys["s$i"], str_repeat("i", 16));
 }
+// Alternate a shared, incompressible broadcast with distinct batches on the same ciphers.
+$distinct = $batches;
+$broadcast = array_fill_keys(array_keys($batches), [random_bytes(2048)]);
 $offsets = [];
 for($tick = 0; $tick < 10; ++$tick){
+	$batches = $tick % 2 === 0 ? $broadcast : $distinct;
 	$payloads = packetbatch_encode($batches, $encryptors, 6, 256);
 	if(array_keys($payloads) !== array_keys($batches)) echo "Wrong keys\n";
 	foreach($payloads as $id => $payload){

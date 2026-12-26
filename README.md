@@ -3,11 +3,14 @@
 Frames, compresses and encrypts the packets of all PocketMine-MP players in one native call.
 
 - `packetbatch_encode()` handles the send buffers of many sessions. It uses up to 4 threads when there is enough data.
+- `packetbatch_broadcast($sessions, $packets)` appends encoded strings to standard PocketMine NetworkSession buffers. It returns false without modifying any buffer when a session is unsupported, so the caller can use the normal PHP loop. Keep this optional fast path in sync with NetworkSession::addToSendBuffer().
 - `PacketBatchEncryptor` holds the encryption state of one session.
 
 PocketMine-MP (ErodiaPE fork) uses the extension when it is loaded and falls back to PHP otherwise. Both give the same results.
 
-## Performance
+Workers are created lazily and joined at PHP request shutdown. Each worker retains one libdeflate context for the current level and a framing buffer of up to 1 MiB between calls. Compression scales with unique input bytes and encryption with per-session payload bytes, using one additional worker per 12 KiB up to four threads including the caller. Shared batches are compressed once.
+
+## Performance (original 0.1 benchmark)
 
 | Players | PHP | packetbatch |
 |---|---|---|

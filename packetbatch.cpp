@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -39,7 +40,7 @@ constexpr char TYPE_NONE = '\xff';
 constexpr size_t KEY_BYTES = 32;
 constexpr size_t IV_BYTES = 16;
 constexpr size_t CHECKSUM_BYTES = 8;
-constexpr size_t BYTES_PER_THREAD = 48 * 1024; // below this, starting a thread costs more than it saves
+constexpr size_t BYTES_PER_THREAD = 12 * 1024;
 constexpr size_t MAX_THREADS = 4;
 
 template <auto Free>
@@ -170,27 +171,109 @@ struct Batch {
 	std::vector<zend_string *> packets;
 	Encryptor *encryptor;
 	std::string result;
+	size_t jobIndex = 0;
 };
 
 // Sessions which received the same packets share one compressed payload.
 struct Job {
-	std::vector<Batch *> batches;
+	Batch *source = nullptr;
 	std::string payload;
 	bool hasEncryptor = false;
+	zend_string *plain = nullptr; // Borrowed from the first unencrypted return value.
 };
+
+struct Scratch {
+	CompressorPointer compressor;
+	int level = -1;
+	std::string raw;
+};
+
+class Encoder;
+using Phase = void (Encoder::*)(Scratch &);
+
+// Each PHP request owns its workers. They never call Zend or outlive the request.
+class Worker {
+	std::mutex mutex;
+	std::condition_variable changed;
+	Encoder *encoder = nullptr;
+	Phase phase = nullptr;
+	bool stopping = false;
+	std::thread thread;
+
+	void loop() {
+		Scratch scratch;
+		std::unique_lock<std::mutex> lock(mutex);
+		for (;;) {
+			changed.wait(lock, [&] { return encoder || stopping; });
+			if (stopping) {
+				return;
+			}
+			lock.unlock();
+			(encoder->*phase)(scratch);
+			lock.lock();
+			encoder = nullptr;
+			changed.notify_one();
+		}
+	}
+
+public:
+	Worker() : thread(&Worker::loop, this) {}
+
+	void start(Encoder *task, Phase fn) {
+		std::lock_guard<std::mutex> lock(mutex);
+		encoder = task;
+		phase = fn;
+		changed.notify_one();
+	}
+
+	void wait() {
+		std::unique_lock<std::mutex> lock(mutex);
+		changed.wait(lock, [&] { return !encoder; });
+	}
+
+	~Worker() {
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			stopping = true;
+			changed.notify_one();
+		}
+		thread.join();
+	}
+};
+
+struct Pool {
+	Scratch caller;
+	std::unique_ptr<Worker> workers[MAX_THREADS - 1];
+};
+ZEND_TLS Pool *pool = nullptr;
+
+size_t workerCount(size_t tasks, size_t bytes) {
+	static const size_t cores = std::max(1u, std::thread::hardware_concurrency());
+	return std::min({MAX_THREADS, tasks, bytes / BYTES_PER_THREAD + 1, cores});
+}
 
 class Encoder {
 public:
-	Encoder(std::vector<Job> &jobs, int level, bool neverCompress, zend_long threshold) :
-		jobs(jobs), level(level), neverCompress(neverCompress), threshold(threshold) {}
+	Encoder(std::vector<Job> &jobs, std::vector<Batch> &batches, int level, bool neverCompress, zend_long threshold) :
+		jobs(jobs), batches(batches), level(level), neverCompress(neverCompress), threshold(threshold) {}
 
-	void run(size_t threadCount) {
+	void run(size_t threadCount, bool encrypt) {
 		// Phase 1: frame, compress and validate payload sizes before mutating any encryptor state.
 		runPhase(threadCount, &Encoder::compressWork);
 		if (error) {
 			std::rethrow_exception(error);
 		}
-		runPhase(threadCount, &Encoder::encryptWork);
+		if (!encrypt) {
+			return;
+		}
+		// Shared payloads still have one independent cipher per recipient.
+		size_t bytes = 0;
+		for (const Batch &batch : batches) {
+			if (batch.encryptor) {
+				bytes += jobs[batch.jobIndex].payload.size();
+			}
+		}
+		runPhase(workerCount(batches.size(), bytes), &Encoder::encryptWork);
 		if (error) {
 			std::rethrow_exception(error);
 		}
@@ -198,6 +281,7 @@ public:
 
 private:
 	std::vector<Job> &jobs;
+	std::vector<Batch> &batches;
 	const int level;
 	const bool neverCompress;
 	const zend_long threshold;
@@ -214,46 +298,47 @@ private:
 		}
 	}
 
-	void runPhase(size_t threadCount, void (Encoder::*fn)()) {
+	void runPhase(size_t threadCount, Phase fn) {
 		next.store(0, std::memory_order_relaxed);
-		std::vector<std::thread> threads;
-		threads.reserve(threadCount);
+		size_t count = 0;
 		try {
-			while (threads.size() + 1 < threadCount) {
-				threads.emplace_back([this, fn] { (this->*fn)(); });
+			while (count + 1 < threadCount) {
+				auto &worker = pool->workers[count];
+				if (!worker) {
+					worker = std::make_unique<Worker>();
+				}
+				++count;
 			}
 		} catch (const std::system_error &) {
-			// No thread available. The current threads do all the work.
-		} catch (...) {
-			failed.store(true, std::memory_order_relaxed);
-			for (std::thread &thread : threads) {
-				thread.join();
-			}
-			throw;
+			// The caller and any available workers can finish the job.
 		}
-		(this->*fn)();
-		for (std::thread &thread : threads) {
-			thread.join();
+		for (size_t i = 0; i < count; ++i) {
+			pool->workers[i]->start(this, fn);
+		}
+		(this->*fn)(pool->caller);
+		for (size_t i = 0; i < count; ++i) {
+			pool->workers[i]->wait();
 		}
 	}
 
-	void compressWork() {
+	void compressWork(Scratch &scratch) {
+		auto &compressor = scratch.compressor;
+		auto &raw = scratch.raw;
 		try {
-			CompressorPointer compressor;
-			std::string raw;
 			for (size_t i = next++; i < jobs.size(); i = next++) {
 				if (failed.load(std::memory_order_relaxed)) {
 					return;
 				}
 				Job &job = jobs[i];
-				frame(raw, job.batches.front()->packets);
+				frame(raw, job.source->packets);
 				std::string &payload = job.payload;
 				if (neverCompress || static_cast<zend_long>(raw.size()) < threshold) {
 					payload.reserve(1 + raw.size());
 					payload.assign(1, TYPE_NONE);
 					payload.append(raw);
 				} else {
-					if (!compressor) {
+					if (!compressor || scratch.level != level) {
+						scratch.level = level;
 						compressor.reset(libdeflate_alloc_compressor(level));
 						if (!compressor) {
 							throw std::bad_alloc();
@@ -274,33 +359,21 @@ private:
 		} catch (...) {
 			recordError();
 		}
+		if (raw.capacity() > 1024 * 1024) {
+			std::string().swap(raw);
+		}
 	}
 
-	void encryptWork() {
+	void encryptWork(Scratch &) {
 		try {
-			for (size_t i = next++; i < jobs.size(); i = next++) {
+			for (size_t i = next++; i < batches.size(); i = next++) {
 				if (failed.load(std::memory_order_relaxed)) {
 					return;
 				}
-				Job &job = jobs[i];
-				Batch *lastPlain = nullptr;
-				for (Batch *batch : job.batches) {
-					if (batch->encryptor == nullptr) {
-						lastPlain = batch;
-					}
-				}
-				for (Batch *batch : job.batches) {
-					if (failed.load(std::memory_order_relaxed)) {
-						return;
-					}
-					if (batch->encryptor != nullptr) {
-						batch->result = batch->encryptor->encrypt(job.payload.data(), job.payload.size());
-					} else if (batch != lastPlain) {
-						batch->result = job.payload;
-					}
-				}
-				if (lastPlain != nullptr) {
-					lastPlain->result = std::move(job.payload);
+				Batch &batch = batches[i];
+				if (batch.encryptor) {
+					const auto &payload = jobs[batch.jobIndex].payload;
+					batch.result = batch.encryptor->encrypt(payload.data(), payload.size());
 				}
 			}
 		} catch (...) {
@@ -375,7 +448,7 @@ ZEND_END_ARG_INFO()
 
 PHP_FUNCTION(packetbatch_encode) {
 	HashTable *batches, *encryptors;
-	zend_long level, threshold;
+	zend_long level, threshold = 0;
 	bool neverCompress;
 	ZEND_PARSE_PARAMETERS_START(4, 4)
 		Z_PARAM_ARRAY_HT(batches)
@@ -435,19 +508,33 @@ PHP_FUNCTION(packetbatch_encode) {
 					bytes += ZSTR_LEN(packet);
 				}
 			}
-			Job &job = jobs[inserted.first->second];
-			job.batches.push_back(&batch);
+			batch.jobIndex = inserted.first->second;
+			Job &job = jobs[batch.jobIndex];
+			job.source = &batch;
 			if (batch.encryptor != nullptr) {
 				job.hasEncryptor = true;
 			}
 		}
-		const size_t threads = std::min({MAX_THREADS, jobs.size(), bytes / BYTES_PER_THREAD + 1, static_cast<size_t>(std::max(1u, std::thread::hardware_concurrency()))});
-		Encoder(jobs, static_cast<int>(level), neverCompress, threshold).run(threads);
+		if (!pool) {
+			pool = new Pool();
+		}
+		const size_t threads = neverCompress ? 1 : workerCount(jobs.size(), bytes);
+		Encoder(jobs, work, static_cast<int>(level), neverCompress, threshold).run(threads, !usedEncryptors.empty());
 
 		array_init_size(return_value, zend_hash_num_elements(batches));
 		for (const Batch &batch : work) {
 			zval result;
-			ZVAL_STRINGL(&result, batch.result.data(), batch.result.size());
+			if (batch.encryptor) {
+				ZVAL_STRINGL(&result, batch.result.data(), batch.result.size());
+			} else {
+				Job &job = jobs[batch.jobIndex];
+				if (job.plain) {
+					ZVAL_STR_COPY(&result, job.plain);
+				} else {
+					ZVAL_STRINGL(&result, job.payload.data(), job.payload.size());
+					job.plain = Z_STR(result);
+				}
+			}
 			if (batch.key != nullptr) {
 				zend_hash_update(Z_ARRVAL_P(return_value), batch.key, &result);
 			} else {
@@ -469,7 +556,69 @@ static const zend_function_entry encryptor_methods[] = {
 	PHP_FE_END
 };
 
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_packetbatch_broadcast, 0, 2, _IS_BOOL, 0)
+	ZEND_ARG_TYPE_INFO(0, sessions, IS_ARRAY, 0)
+	ZEND_ARG_TYPE_INFO(0, packets, IS_ARRAY, 0)
+ZEND_END_ARG_INFO()
+
+// Keep the original zend_strings so identical batches still share compression.
+// Reject unsupported sessions before changing any queue (including plugin subclasses).
+PHP_FUNCTION(packetbatch_broadcast) {
+	HashTable *sessions, *packets;
+	ZEND_PARSE_PARAMETERS_START(2, 2)
+		Z_PARAM_ARRAY_HT(sessions)
+		Z_PARAM_ARRAY_HT(packets)
+	ZEND_PARSE_PARAMETERS_END();
+	zval *packet, *session;
+	ZEND_HASH_FOREACH_VAL(packets, packet) {
+		if (Z_TYPE_P(packet) != IS_STRING) {
+			RETURN_FALSE;
+		}
+	} ZEND_HASH_FOREACH_END();
+	zend_class_entry *ce = nullptr;
+	uint32_t offset = 0;
+	ZEND_HASH_FOREACH_VAL(sessions, session) {
+		if (Z_TYPE_P(session) != IS_OBJECT) {
+			RETURN_FALSE;
+		}
+		if (!ce) {
+			ce = Z_OBJCE_P(session);
+			if (!zend_string_equals_literal(ce->name, "pocketmine\\network\\mcpe\\NetworkSession")) {
+				RETURN_FALSE;
+			}
+			auto *info = static_cast<zend_property_info *>(zend_hash_str_find_ptr(&ce->properties_info, ZEND_STRL("sendBuffer")));
+			if (!info || !(info->flags & ZEND_ACC_PRIVATE) || (info->flags & (ZEND_ACC_STATIC | ZEND_ACC_READONLY))) {
+				RETURN_FALSE;
+			}
+#if PHP_VERSION_ID >= 80400
+			if (info->hooks || (info->flags & ZEND_ACC_VIRTUAL)) {
+				RETURN_FALSE;
+			}
+#endif
+			offset = info->offset;
+		}
+		if (Z_OBJCE_P(session) != ce) {
+			RETURN_FALSE;
+		}
+		zval *buffer = OBJ_PROP(Z_OBJ_P(session), offset);
+		if (Z_TYPE_P(buffer) != IS_ARRAY || !zend_array_is_list(Z_ARRVAL_P(buffer)) ||
+				Z_ARRVAL_P(buffer)->nNextFreeElement > static_cast<zend_long>(zend_hash_num_elements(Z_ARRVAL_P(buffer)))) {
+			RETURN_FALSE;
+		}
+	} ZEND_HASH_FOREACH_END();
+	ZEND_HASH_FOREACH_VAL(sessions, session) {
+		zval *buffer = OBJ_PROP(Z_OBJ_P(session), offset);
+		SEPARATE_ARRAY(buffer);
+		ZEND_HASH_FOREACH_VAL(packets, packet) {
+			Z_TRY_ADDREF_P(packet);
+			zend_hash_next_index_insert(Z_ARRVAL_P(buffer), packet);
+		} ZEND_HASH_FOREACH_END();
+	} ZEND_HASH_FOREACH_END();
+	RETURN_TRUE;
+}
+
 static const zend_function_entry packetbatch_functions[] = {
+	PHP_FE(packetbatch_broadcast, arginfo_packetbatch_broadcast)
 	PHP_FE(packetbatch_encode, arginfo_packetbatch_encode)
 	PHP_FE_END
 };
@@ -487,6 +636,12 @@ PHP_MINIT_FUNCTION(packetbatch) {
 	return SUCCESS;
 }
 
+PHP_RSHUTDOWN_FUNCTION(packetbatch) {
+	delete pool;
+	pool = nullptr;
+	return SUCCESS;
+}
+
 PHP_MINFO_FUNCTION(packetbatch) {
 	php_info_print_table_start();
 	php_info_print_table_row(2, "packetbatch support", "enabled");
@@ -499,7 +654,7 @@ zend_module_entry packetbatch_module_entry = {
 	"packetbatch",
 	packetbatch_functions,
 	PHP_MINIT(packetbatch),
-	nullptr, nullptr, nullptr,
+	nullptr, nullptr, PHP_RSHUTDOWN(packetbatch),
 	PHP_MINFO(packetbatch),
 	PHP_PACKETBATCH_VERSION,
 	STANDARD_MODULE_PROPERTIES
