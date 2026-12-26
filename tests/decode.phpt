@@ -79,6 +79,14 @@ try {
 } catch (Exception $e) {
 	echo "type:" . $e->getCode() . "\n";
 }
+
+// 10. maxDecompressionSize == 0 throws ValueError
+try {
+	packetbatch_decode("\xff\x01a", null, true, 0, 0, 500);
+	echo "FAIL maxsize0\n";
+} catch (ValueError $e) {
+	echo "maxsize0:ok\n";
+}
 ?>
 --EXPECT--
 bool(true)
@@ -90,3 +98,4 @@ limit:5
 maxsize:4
 trunc:6
 type:3
+maxsize0:ok

@@ -21,6 +21,7 @@
 
 #include <libdeflate.h>
 #include <openssl/crypto.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 
 extern "C" {
@@ -65,7 +66,7 @@ std::string toHex(const unsigned char *data, size_t len) {
 	return out;
 }
 
-thread_local libdeflate_decompressor *decompressor = nullptr;
+ZEND_TLS libdeflate_decompressor *decompressor = nullptr;
 
 template <auto Free>
 struct Deleter {
@@ -173,6 +174,7 @@ struct Decryptor {
 		if (!cipher || !digest ||
 			EVP_DecryptInit_ex(cipher.get(), EVP_aes_256_ctr(), nullptr, key, reinterpret_cast<const unsigned char *>(iv)) != 1 ||
 			EVP_DigestInit_ex(digest.get(), EVP_sha256(), nullptr) != 1) {
+			ERR_clear_error();
 			OPENSSL_cleanse(key, KEY_BYTES);
 			throw std::runtime_error("Failed to initialise AES-256-CTR");
 		}
@@ -197,6 +199,7 @@ struct Decryptor {
 		if (EVP_DecryptUpdate(cipher.get(), reinterpret_cast<unsigned char *>(&decrypted[0]), &outLen,
 			reinterpret_cast<const unsigned char *>(encrypted), static_cast<int>(length)) != 1 ||
 			static_cast<size_t>(outLen) != length) {
+			ERR_clear_error();
 			broken = true;
 			throw DecodeError(ERR_DECRYPT, "AES-256-CTR failed");
 		}
@@ -212,6 +215,7 @@ struct Decryptor {
 			EVP_DigestUpdate(digest.get(), decrypted.data(), payloadLen) != 1 ||
 			EVP_DigestUpdate(digest.get(), key, KEY_BYTES) != 1 ||
 			EVP_DigestFinal_ex(digest.get(), hash, nullptr) != 1) {
+			ERR_clear_error();
 			throw DecodeError(ERR_DECRYPT, "SHA-256 failed");
 		}
 		const auto *actual = reinterpret_cast<const unsigned char *>(decrypted.data() + payloadLen);
@@ -254,22 +258,26 @@ void freeDecryptor(zend_object *object) {
 	zend_object_std_dtor(object);
 }
 
-std::string decompressDeflate(libdeflate_decompressor *dec, const char *data, size_t len, size_t maxSize) {
+struct RawBuffer {
+	std::unique_ptr<char[]> data;
+	size_t size = 0;
+};
+
+RawBuffer decompressDeflate(libdeflate_decompressor *dec, const char *data, size_t len, size_t maxSize) {
 	if (maxSize == 0) {
 		throw DecodeError(ERR_DECOMPRESS, "Failed to decompress data");
 	}
 	size_t cap = std::min(maxSize, std::max<size_t>(4096, len * 4));
-	std::string out;
 	bool tryZlib = false;
 	while (true) {
-		out.resize(cap);
+		// Uninitialized buffer avoids wasting CPU zero-filling multi-MB buffers on zip-bombs.
+		std::unique_ptr<char[]> buf(new char[cap]);
 		size_t actualOut = 0;
 		libdeflate_result res = tryZlib ?
-			libdeflate_zlib_decompress(dec, data, len, &out[0], cap, &actualOut) :
-			libdeflate_deflate_decompress(dec, data, len, &out[0], cap, &actualOut);
+			libdeflate_zlib_decompress(dec, data, len, buf.get(), cap, &actualOut) :
+			libdeflate_deflate_decompress(dec, data, len, buf.get(), cap, &actualOut);
 		if (res == LIBDEFLATE_SUCCESS) {
-			out.resize(actualOut);
-			return out;
+			return RawBuffer{std::move(buf), actualOut};
 		}
 		if (res == LIBDEFLATE_INSUFFICIENT_SPACE) {
 			if (cap >= maxSize) {
@@ -864,8 +872,8 @@ PHP_FUNCTION(packetbatch_decode) {
 		Z_PARAM_LONG(maxPackets)
 	ZEND_PARSE_PARAMETERS_END();
 
-	if (maxDecompressionSize < 0) {
-		zend_argument_value_error(5, "must be greater than or equal to 0");
+	if (maxDecompressionSize < 1) {
+		zend_argument_value_error(5, "must be greater than or equal to 1");
 		RETURN_THROWS();
 	}
 	if (maxPackets < 1) {
@@ -893,7 +901,7 @@ PHP_FUNCTION(packetbatch_decode) {
 			throw DecodeError(ERR_EMPTY_PAYLOAD, "No bytes in payload");
 		}
 
-		std::string decompressedStorage;
+		RawBuffer decompressedStorage;
 		if (enableCompression) {
 			const uint8_t typeId = static_cast<uint8_t>(data[0]);
 			const char *body = data + 1;
@@ -909,8 +917,8 @@ PHP_FUNCTION(packetbatch_decode) {
 					}
 				}
 				decompressedStorage = decompressDeflate(decompressor, body, bodyLen, static_cast<size_t>(maxDecompressionSize));
-				data = decompressedStorage.data();
-				dataLen = decompressedStorage.size();
+				data = decompressedStorage.data.get();
+				dataLen = decompressedStorage.size;
 			} else {
 				throw DecodeError(ERR_COMPRESSION_TYPE, "Packet compressed with unexpected compression type " + std::to_string(typeId));
 			}
