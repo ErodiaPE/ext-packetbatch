@@ -1,4 +1,3 @@
-// Frames, compresses and encrypts the outgoing packets of many Minecraft: Bedrock sessions in one call.
 #ifdef HAVE_CONFIG_H
 #include "config.h"
 #endif
@@ -191,7 +190,6 @@ public:
 		if (error) {
 			std::rethrow_exception(error);
 		}
-		// Phase 2: encrypt or move payloads into each batch.
 		runPhase(threadCount, &Encoder::encryptWork);
 		if (error) {
 			std::rethrow_exception(error);
@@ -226,6 +224,12 @@ private:
 			}
 		} catch (const std::system_error &) {
 			// No thread available. The current threads do all the work.
+		} catch (...) {
+			failed.store(true, std::memory_order_relaxed);
+			for (std::thread &thread : threads) {
+				thread.join();
+			}
+			throw;
 		}
 		(this->*fn)();
 		for (std::thread &thread : threads) {

@@ -47,21 +47,32 @@ for($tick = 0; $tick < 10; ++$tick){
 }
 var_dump(bin2hex(packetbatch_encode([["a", "bc"]], [], 6, 256)[0]), bin2hex(packetbatch_encode([["a"]], [], 6, null)[0]));
 var_dump(packetbatch_encode([], [], 6, 0));
+$plainShared = packetbatch_encode([[str_repeat("z", 512)], [str_repeat("z", 512)]], [null, null], 0, 0);
+var_dump($plainShared[0] === $plainShared[1], gzinflate(substr($plainShared[0], 1)) === frame([str_repeat("z", 512)]));
+$level12 = packetbatch_encode([[str_repeat("z", 512)]], [], 12, 0)[0];
+var_dump($level12[0] === "\x00", gzinflate(substr($level12, 1)) === frame([str_repeat("z", 512)]));
+var_dump(bin2hex(packetbatch_encode([[]], [], 6, 0)[0]));
 
 $e = new PacketBatchEncryptor(str_repeat("k", 32), str_repeat("i", 16));
+$direct = $e->encrypt("hello");
+$plainDirect = openssl_decrypt($direct, "aes-256-ctr", str_repeat("k", 32), OPENSSL_RAW_DATA, str_repeat("i", 16));
+var_dump(substr($plainDirect, 0, 5) === "hello", substr($plainDirect, 5) === substr(hash("sha256", pack("P", 0) . "hello" . str_repeat("k", 32), true), 0, 8));
 foreach([
 	fn() => new PacketBatchEncryptor("short", str_repeat("i", 16)),
+	fn() => new PacketBatchEncryptor(str_repeat("k", 32), "short"),
 	fn() => packetbatch_encode([["a"], ["b"]], [$e, $e], 6, 0),
 	fn() => packetbatch_encode(["a"], [], 6, 0),
 	fn() => packetbatch_encode([[1]], [], 6, 0),
 	fn() => packetbatch_encode([["a"]], [new stdClass], 6, 0),
+	fn() => packetbatch_encode([["a"]], [], -1, 0),
 	fn() => packetbatch_encode([["a"]], [], 99, 0),
-	fn() => clone $e
+	fn() => clone $e,
+	fn() => serialize($e),
 ] as $f){
 	try{
 		$f();
 		echo "No error\n";
-	}catch(Error $error){
+	}catch(Throwable $error){
 		echo get_class($error), ": ", $error->getMessage(), "\n";
 	}
 }
@@ -71,10 +82,20 @@ string(12) "ff0161026263"
 string(6) "ff0161"
 array(0) {
 }
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+string(6) "000300"
+bool(true)
+bool(true)
 ValueError: PacketBatchEncryptor::__construct(): Argument #1 ($key) must be exactly 32 bytes long
+ValueError: PacketBatchEncryptor::__construct(): Argument #2 ($iv) must be exactly 16 bytes long
 ValueError: An encryptor cannot be used by more than one batch
 ValueError: Each batch must be an array of packet buffers
 ValueError: Packet buffers must be strings
 ValueError: Encryptors must be initialised PacketBatchEncryptor objects or null
 ValueError: packetbatch_encode(): Argument #3 ($level) must be between 0 and 12
+ValueError: packetbatch_encode(): Argument #3 ($level) must be between 0 and 12
 Error: Trying to clone an uncloneable object of class PacketBatchEncryptor
+Exception: Serialization of 'PacketBatchEncryptor' is not allowed
