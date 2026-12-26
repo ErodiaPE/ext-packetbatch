@@ -43,6 +43,30 @@ constexpr size_t CHECKSUM_BYTES = 8;
 constexpr size_t BYTES_PER_THREAD = 12 * 1024;
 constexpr size_t MAX_THREADS = 4;
 
+constexpr zend_long ERR_DECRYPT = 1;
+constexpr zend_long ERR_EMPTY_PAYLOAD = 2;
+constexpr zend_long ERR_COMPRESSION_TYPE = 3;
+constexpr zend_long ERR_DECOMPRESS = 4;
+constexpr zend_long ERR_HARD_LIMIT = 5;
+constexpr zend_long ERR_BATCH_DECODE = 6;
+
+struct DecodeError : public std::runtime_error {
+	zend_long code;
+	DecodeError(zend_long code, const std::string &msg) : std::runtime_error(msg), code(code) {}
+};
+
+std::string toHex(const unsigned char *data, size_t len) {
+	static constexpr char HEX[] = "0123456789abcdef";
+	std::string out(len * 2, '\0');
+	for (size_t i = 0; i < len; ++i) {
+		out[i * 2] = HEX[data[i] >> 4];
+		out[i * 2 + 1] = HEX[data[i] & 0x0f];
+	}
+	return out;
+}
+
+thread_local libdeflate_decompressor *decompressor = nullptr;
+
 template <auto Free>
 struct Deleter {
 	template <typename T>
@@ -134,6 +158,136 @@ zend_object *createEncryptor(zend_class_entry *type) {
 void freeEncryptor(zend_object *object) {
 	delete fromObject(object)->encryptor;
 	zend_object_std_dtor(object);
+}
+
+// AES-256-CTR decryptor with truncated SHA-256 checksum verification, matching EncryptionContext::decrypt().
+struct Decryptor {
+	CipherContext cipher{EVP_CIPHER_CTX_new()};
+	DigestContext digest{EVP_MD_CTX_new()};
+	unsigned char key[KEY_BYTES];
+	uint64_t counter = 0;
+	bool broken = false;
+
+	Decryptor(const char *keyBytes, const char *iv) {
+		std::memcpy(key, keyBytes, KEY_BYTES);
+		if (!cipher || !digest ||
+			EVP_DecryptInit_ex(cipher.get(), EVP_aes_256_ctr(), nullptr, key, reinterpret_cast<const unsigned char *>(iv)) != 1 ||
+			EVP_DigestInit_ex(digest.get(), EVP_sha256(), nullptr) != 1) {
+			OPENSSL_cleanse(key, KEY_BYTES);
+			throw std::runtime_error("Failed to initialise AES-256-CTR");
+		}
+	}
+
+	~Decryptor() {
+		OPENSSL_cleanse(key, KEY_BYTES);
+	}
+
+	std::string decrypt(const char *encrypted, size_t length) {
+		if (broken) {
+			throw DecodeError(ERR_DECRYPT, "Decryptor is in an invalid state");
+		}
+		if (length < CHECKSUM_BYTES + 1) {
+			throw DecodeError(ERR_DECRYPT, "Payload is too short");
+		}
+		if (length > INT32_MAX) {
+			throw DecodeError(ERR_DECRYPT, "Payload is too large to decrypt");
+		}
+		std::string decrypted(length, '\0');
+		int outLen = 0;
+		if (EVP_DecryptUpdate(cipher.get(), reinterpret_cast<unsigned char *>(&decrypted[0]), &outLen,
+			reinterpret_cast<const unsigned char *>(encrypted), static_cast<int>(length)) != 1 ||
+			static_cast<size_t>(outLen) != length) {
+			broken = true;
+			throw DecodeError(ERR_DECRYPT, "AES-256-CTR failed");
+		}
+		const size_t payloadLen = length - CHECKSUM_BYTES;
+		const uint64_t packetCounter = counter++;
+		unsigned char prefix[8];
+		for (int i = 0; i < 8; ++i) {
+			prefix[i] = static_cast<unsigned char>(packetCounter >> (i * 8));
+		}
+		unsigned char hash[EVP_MAX_MD_SIZE];
+		if (EVP_DigestInit_ex(digest.get(), nullptr, nullptr) != 1 ||
+			EVP_DigestUpdate(digest.get(), prefix, sizeof(prefix)) != 1 ||
+			EVP_DigestUpdate(digest.get(), decrypted.data(), payloadLen) != 1 ||
+			EVP_DigestUpdate(digest.get(), key, KEY_BYTES) != 1 ||
+			EVP_DigestFinal_ex(digest.get(), hash, nullptr) != 1) {
+			throw DecodeError(ERR_DECRYPT, "SHA-256 failed");
+		}
+		const auto *actual = reinterpret_cast<const unsigned char *>(decrypted.data() + payloadLen);
+		if (CRYPTO_memcmp(hash, actual, CHECKSUM_BYTES) != 0) {
+			throw DecodeError(
+				ERR_DECRYPT,
+				"Encrypted packet " + std::to_string(packetCounter) +
+				" has invalid checksum (expected " + toHex(hash, CHECKSUM_BYTES) +
+				", got " + toHex(actual, CHECKSUM_BYTES) + ")"
+			);
+		}
+		decrypted.resize(payloadLen);
+		return decrypted;
+	}
+};
+
+struct DecryptorObject {
+	Decryptor *decryptor;
+	zend_object std;
+};
+
+zend_class_entry *decryptorClass;
+zend_object_handlers decryptorHandlers;
+
+inline DecryptorObject *fromDecryptorObject(zend_object *object) {
+	return reinterpret_cast<DecryptorObject *>(reinterpret_cast<char *>(object) - offsetof(DecryptorObject, std));
+}
+
+zend_object *createDecryptor(zend_class_entry *type) {
+	auto *object = static_cast<DecryptorObject *>(zend_object_alloc(sizeof(DecryptorObject), type));
+	object->decryptor = nullptr;
+	zend_object_std_init(&object->std, type);
+	object_properties_init(&object->std, type);
+	object->std.handlers = &decryptorHandlers;
+	return &object->std;
+}
+
+void freeDecryptor(zend_object *object) {
+	delete fromDecryptorObject(object)->decryptor;
+	zend_object_std_dtor(object);
+}
+
+std::string decompressDeflate(libdeflate_decompressor *dec, const char *data, size_t len, size_t maxSize) {
+	if (maxSize == 0) {
+		throw DecodeError(ERR_DECOMPRESS, "Failed to decompress data");
+	}
+	size_t cap = std::min(maxSize, std::max<size_t>(4096, len * 4));
+	std::string out;
+	bool tryZlib = false;
+	while (true) {
+		out.resize(cap);
+		size_t actualOut = 0;
+		libdeflate_result res = tryZlib ?
+			libdeflate_zlib_decompress(dec, data, len, &out[0], cap, &actualOut) :
+			libdeflate_deflate_decompress(dec, data, len, &out[0], cap, &actualOut);
+		if (res == LIBDEFLATE_SUCCESS) {
+			out.resize(actualOut);
+			return out;
+		}
+		if (res == LIBDEFLATE_INSUFFICIENT_SPACE) {
+			if (cap >= maxSize) {
+				throw DecodeError(ERR_DECOMPRESS, "Failed to decompress data");
+			}
+			cap = cap > maxSize / 2 ? maxSize : cap * 2;
+			continue;
+		}
+		if (!tryZlib && len >= 2) {
+			const uint8_t b0 = static_cast<uint8_t>(data[0]);
+			const uint8_t b1 = static_cast<uint8_t>(data[1]);
+			if ((b0 & 0x0f) == 8 && (((static_cast<uint16_t>(b0) << 8) | b1) % 31) == 0) {
+				tryZlib = true;
+				continue;
+			}
+		}
+		throw DecodeError(ERR_DECOMPRESS, "Failed to decompress data");
+	}
 }
 
 // Appends the packets with their varint length prefixes, as PacketBatch::encodeRaw() does.
@@ -629,9 +783,195 @@ PHP_FUNCTION(packetbatch_broadcast) {
 	RETURN_TRUE;
 }
 
+ZEND_BEGIN_ARG_INFO_EX(arginfo_decryptor_construct, 0, 0, 2)
+	ZEND_ARG_TYPE_INFO(0, key, IS_STRING, 0)
+	ZEND_ARG_TYPE_INFO(0, iv, IS_STRING, 0)
+ZEND_END_ARG_INFO()
+
+PHP_METHOD(PacketBatchDecryptor, __construct) {
+	zend_string *key, *iv;
+	ZEND_PARSE_PARAMETERS_START(2, 2)
+		Z_PARAM_STR(key)
+		Z_PARAM_STR(iv)
+	ZEND_PARSE_PARAMETERS_END();
+	if (ZSTR_LEN(key) != KEY_BYTES) {
+		zend_argument_value_error(1, "must be exactly 32 bytes long");
+		RETURN_THROWS();
+	}
+	if (ZSTR_LEN(iv) != IV_BYTES) {
+		zend_argument_value_error(2, "must be exactly 16 bytes long");
+		RETURN_THROWS();
+	}
+	DecryptorObject *object = fromDecryptorObject(Z_OBJ_P(ZEND_THIS));
+	if (object->decryptor != nullptr) {
+		zend_throw_error(nullptr, "PacketBatchDecryptor is already initialised");
+		RETURN_THROWS();
+	}
+	try {
+		object->decryptor = new Decryptor(ZSTR_VAL(key), ZSTR_VAL(iv));
+	} catch (const std::exception &e) {
+		zend_throw_error(nullptr, "%s", e.what());
+		RETURN_THROWS();
+	}
+}
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_decryptor_decrypt, 0, 1, IS_STRING, 0)
+	ZEND_ARG_TYPE_INFO(0, payload, IS_STRING, 0)
+ZEND_END_ARG_INFO()
+
+PHP_METHOD(PacketBatchDecryptor, decrypt) {
+	zend_string *payload;
+	ZEND_PARSE_PARAMETERS_START(1, 1)
+		Z_PARAM_STR(payload)
+	ZEND_PARSE_PARAMETERS_END();
+	Decryptor *decryptor = fromDecryptorObject(Z_OBJ_P(ZEND_THIS))->decryptor;
+	if (decryptor == nullptr) {
+		zend_throw_error(nullptr, "PacketBatchDecryptor is not initialised");
+		RETURN_THROWS();
+	}
+	try {
+		const std::string result = decryptor->decrypt(ZSTR_VAL(payload), ZSTR_LEN(payload));
+		RETVAL_STRINGL(result.data(), result.size());
+	} catch (const DecodeError &e) {
+		zend_throw_exception(zend_ce_exception, e.what(), e.code);
+		RETURN_THROWS();
+	} catch (const std::exception &e) {
+		zend_throw_error(nullptr, "%s", e.what());
+		RETURN_THROWS();
+	}
+}
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_packetbatch_decode, 0, 6, IS_ARRAY, 0)
+	ZEND_ARG_TYPE_INFO(0, payload, IS_STRING, 0)
+	ZEND_ARG_OBJ_INFO(0, decryptor, PacketBatchDecryptor, 1)
+	ZEND_ARG_TYPE_INFO(0, enableCompression, _IS_BOOL, 0)
+	ZEND_ARG_TYPE_INFO(0, expectedCompressionType, IS_LONG, 0)
+	ZEND_ARG_TYPE_INFO(0, maxDecompressionSize, IS_LONG, 0)
+	ZEND_ARG_TYPE_INFO(0, maxPackets, IS_LONG, 0)
+ZEND_END_ARG_INFO()
+
+PHP_FUNCTION(packetbatch_decode) {
+	zend_string *payload;
+	zval *decryptorZv = nullptr;
+	bool enableCompression;
+	zend_long expectedCompressionType, maxDecompressionSize, maxPackets;
+	ZEND_PARSE_PARAMETERS_START(6, 6)
+		Z_PARAM_STR(payload)
+		Z_PARAM_OBJECT_OF_CLASS_OR_NULL(decryptorZv, decryptorClass)
+		Z_PARAM_BOOL(enableCompression)
+		Z_PARAM_LONG(expectedCompressionType)
+		Z_PARAM_LONG(maxDecompressionSize)
+		Z_PARAM_LONG(maxPackets)
+	ZEND_PARSE_PARAMETERS_END();
+
+	if (maxDecompressionSize < 0) {
+		zend_argument_value_error(5, "must be greater than or equal to 0");
+		RETURN_THROWS();
+	}
+	if (maxPackets < 1) {
+		zend_argument_value_error(6, "must be greater than or equal to 1");
+		RETURN_THROWS();
+	}
+
+	try {
+		std::string decryptedStorage;
+		const char *data = ZSTR_VAL(payload);
+		size_t dataLen = ZSTR_LEN(payload);
+
+		if (decryptorZv != nullptr) {
+			Decryptor *decryptor = fromDecryptorObject(Z_OBJ_P(decryptorZv))->decryptor;
+			if (decryptor == nullptr) {
+				zend_throw_error(nullptr, "PacketBatchDecryptor is not initialised");
+				RETURN_THROWS();
+			}
+			decryptedStorage = decryptor->decrypt(data, dataLen);
+			data = decryptedStorage.data();
+			dataLen = decryptedStorage.size();
+		}
+
+		if (dataLen < 1) {
+			throw DecodeError(ERR_EMPTY_PAYLOAD, "No bytes in payload");
+		}
+
+		std::string decompressedStorage;
+		if (enableCompression) {
+			const uint8_t typeId = static_cast<uint8_t>(data[0]);
+			const char *body = data + 1;
+			const size_t bodyLen = dataLen - 1;
+			if (typeId == static_cast<uint8_t>(TYPE_NONE)) {
+				data = body;
+				dataLen = bodyLen;
+			} else if (static_cast<zend_long>(typeId) == expectedCompressionType && typeId == static_cast<uint8_t>(TYPE_ZLIB)) {
+				if (decompressor == nullptr) {
+					decompressor = libdeflate_alloc_decompressor();
+					if (decompressor == nullptr) {
+						throw std::bad_alloc();
+					}
+				}
+				decompressedStorage = decompressDeflate(decompressor, body, bodyLen, static_cast<size_t>(maxDecompressionSize));
+				data = decompressedStorage.data();
+				dataLen = decompressedStorage.size();
+			} else {
+				throw DecodeError(ERR_COMPRESSION_TYPE, "Packet compressed with unexpected compression type " + std::to_string(typeId));
+			}
+		}
+
+		array_init(return_value);
+		size_t pos = 0;
+		size_t count = 0;
+		while (pos < dataLen) {
+			uint32_t pktLen = 0;
+			bool terminated = false;
+			for (unsigned shift = 0; shift < 35; shift += 7) {
+				if (pos >= dataLen) {
+					zval_ptr_dtor(return_value);
+					ZVAL_NULL(return_value);
+					throw DecodeError(ERR_BATCH_DECODE, "Error decoding packet " + std::to_string(count) + " in batch: Not enough bytes left in buffer");
+				}
+				const uint8_t byte = static_cast<uint8_t>(data[pos++]);
+				pktLen |= static_cast<uint32_t>(byte & 0x7f) << shift;
+				if ((byte & 0x80) == 0) {
+					terminated = true;
+					break;
+				}
+			}
+			if (!terminated) {
+				zval_ptr_dtor(return_value);
+				ZVAL_NULL(return_value);
+				throw DecodeError(ERR_BATCH_DECODE, "Error decoding packet " + std::to_string(count) + " in batch: VarInt did not terminate after 5 bytes!");
+			}
+			if (pktLen > dataLen - pos) {
+				zval_ptr_dtor(return_value);
+				ZVAL_NULL(return_value);
+				throw DecodeError(ERR_BATCH_DECODE, "Error decoding packet " + std::to_string(count) + " in batch: Not enough bytes left in buffer");
+			}
+			if (++count >= static_cast<size_t>(maxPackets)) {
+				zval_ptr_dtor(return_value);
+				ZVAL_NULL(return_value);
+				throw DecodeError(ERR_HARD_LIMIT, "Reached hard limit of " + std::to_string(maxPackets) + " per batch packet");
+			}
+			add_next_index_stringl(return_value, data + pos, pktLen);
+			pos += pktLen;
+		}
+	} catch (const DecodeError &e) {
+		zend_throw_exception(zend_ce_exception, e.what(), e.code);
+		RETURN_THROWS();
+	} catch (const std::exception &e) {
+		zend_throw_error(nullptr, "%s", e.what());
+		RETURN_THROWS();
+	}
+}
+
+static const zend_function_entry decryptor_methods[] = {
+	PHP_ME(PacketBatchDecryptor, __construct, arginfo_decryptor_construct, ZEND_ACC_PUBLIC)
+	PHP_ME(PacketBatchDecryptor, decrypt, arginfo_decryptor_decrypt, ZEND_ACC_PUBLIC)
+	PHP_FE_END
+};
+
 static const zend_function_entry packetbatch_functions[] = {
 	PHP_FE(packetbatch_broadcast, arginfo_packetbatch_broadcast)
 	PHP_FE(packetbatch_encode, arginfo_packetbatch_encode)
+	PHP_FE(packetbatch_decode, arginfo_packetbatch_decode)
 	PHP_FE_END
 };
 
@@ -645,12 +985,27 @@ PHP_MINIT_FUNCTION(packetbatch) {
 	encryptorHandlers.offset = offsetof(EncryptorObject, std);
 	encryptorHandlers.free_obj = freeEncryptor;
 	encryptorHandlers.clone_obj = nullptr; // two streams with the same key and counter would leak plaintext
+
+	zend_class_entry dce;
+	INIT_CLASS_ENTRY(dce, "PacketBatchDecryptor", decryptor_methods);
+	decryptorClass = zend_register_internal_class(&dce);
+	decryptorClass->ce_flags |= ZEND_ACC_FINAL | ZEND_ACC_NO_DYNAMIC_PROPERTIES | ZEND_ACC_NOT_SERIALIZABLE;
+	decryptorClass->create_object = createDecryptor;
+	std::memcpy(&decryptorHandlers, zend_get_std_object_handlers(), sizeof(zend_object_handlers));
+	decryptorHandlers.offset = offsetof(DecryptorObject, std);
+	decryptorHandlers.free_obj = freeDecryptor;
+	decryptorHandlers.clone_obj = nullptr;
+
 	return SUCCESS;
 }
 
 PHP_RSHUTDOWN_FUNCTION(packetbatch) {
 	delete pool;
 	pool = nullptr;
+	if (decompressor != nullptr) {
+		libdeflate_free_decompressor(decompressor);
+		decompressor = nullptr;
+	}
 	return SUCCESS;
 }
 
