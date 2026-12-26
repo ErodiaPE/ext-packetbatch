@@ -51,7 +51,8 @@ $plainShared = packetbatch_encode([[str_repeat("z", 512)], [str_repeat("z", 512)
 var_dump($plainShared[0] === $plainShared[1], gzinflate(substr($plainShared[0], 1)) === frame([str_repeat("z", 512)]));
 $level12 = packetbatch_encode([[str_repeat("z", 512)]], [], 12, 0)[0];
 var_dump($level12[0] === "\x00", gzinflate(substr($level12, 1)) === frame([str_repeat("z", 512)]));
-var_dump(bin2hex(packetbatch_encode([[]], [], 6, 0)[0]));
+$empty = packetbatch_encode([[]], [], 6, 0)[0];
+var_dump($empty[0] === "\x00", gzinflate(substr($empty, 1)) === "");
 
 $e = new PacketBatchEncryptor(str_repeat("k", 32), str_repeat("i", 16));
 $direct = $e->encrypt("hello");
@@ -86,7 +87,8 @@ bool(true)
 bool(true)
 bool(true)
 bool(true)
-string(6) "000300"
+bool(true)
+bool(true)
 bool(true)
 bool(true)
 ValueError: PacketBatchEncryptor::__construct(): Argument #1 ($key) must be exactly 32 bytes long
