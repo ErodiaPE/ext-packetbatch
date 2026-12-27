@@ -8,7 +8,7 @@ Frames, compresses and encrypts the packets of all PocketMine-MP players in one 
 
 PocketMine-MP (ErodiaPE fork) uses the extension when it is loaded and falls back to PHP otherwise. Both give the same results.
 
-Workers are created lazily and joined at PHP request shutdown. Each worker retains one libdeflate context for the current level and a framing buffer of up to 1 MiB between calls. Compression scales with unique input bytes and encryption with per-session payload bytes, using one additional worker per 12 KiB up to four threads including the caller. Shared batches are compressed once.
+Workers are created lazily and joined at PHP request shutdown. Each worker retains one libdeflate context for the current level and a framing buffer of up to 1 MiB between calls. Compression scales with unique input bytes and encryption with per-session payload bytes, using one additional worker per 12 KiB up to four threads including the caller. Shared batches are compressed once. Starting with 0.3.2, distinct copies of the same small batch can also share the compression job. Matching checks all packet bytes in order, including packet boundaries, and runs before encryption. The extra lookup is limited to batches of up to 64 packets and 4096 payload bytes that could reach the compression threshold. Each recipient keeps its own encryption state.
 
 ## Performance (original 0.1 benchmark)
 

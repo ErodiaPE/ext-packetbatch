@@ -6,7 +6,7 @@ extern "C" {
 #endif
 #include "php.h"
 
-#define PHP_PACKETBATCH_VERSION "0.3.1"
+#define PHP_PACKETBATCH_VERSION "0.3.2"
 
 extern zend_module_entry packetbatch_module_entry;
 #define phpext_packetbatch_ptr &packetbatch_module_entry

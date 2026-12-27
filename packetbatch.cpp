@@ -43,6 +43,8 @@ constexpr size_t IV_BYTES = 16;
 constexpr size_t CHECKSUM_BYTES = 8;
 constexpr size_t BYTES_PER_THREAD = 12 * 1024;
 constexpr size_t MAX_THREADS = 4;
+constexpr size_t MAX_CONTENT_MATCH_BYTES = 4 * 1024;
+constexpr size_t MAX_CONTENT_MATCH_PACKETS = 64;
 
 constexpr zend_long ERR_DECRYPT = 1;
 constexpr zend_long ERR_EMPTY_PAYLOAD = 2;
@@ -333,6 +335,23 @@ struct PacketListHash {
 			hash = (hash ^ (reinterpret_cast<uintptr_t>(packet) >> 4)) * static_cast<size_t>(0x9e3779b97f4a7c15ULL);
 		}
 		return hash;
+	}
+};
+
+struct PacketListContentHash {
+	size_t operator()(const PacketList *key) const {
+		size_t hash = key->size();
+		for (zend_string *packet : *key) {
+			// Zend caches this per string. Packet order affects the hash, and exact comparison checks boundaries.
+			hash = (hash ^ zend_string_hash_val(packet)) * static_cast<size_t>(0x9e3779b97f4a7c15ULL);
+		}
+		return hash;
+	}
+};
+
+struct PacketListContentEqual {
+	bool operator()(const PacketList *left, const PacketList *right) const {
+		return std::equal(left->begin(), left->end(), right->begin(), right->end(), zend_string_equals);
 	}
 };
 
@@ -673,18 +692,40 @@ PHP_FUNCTION(packetbatch_encode) {
 		// All batches are now in their final locations. Borrow packet lists until indexing is complete.
 		std::unordered_map<const PacketList *, size_t, PacketListHash, PacketListEqual> jobIndexes;
 		jobIndexes.reserve(work.size());
+		std::unordered_map<const PacketList *, size_t, PacketListContentHash, PacketListContentEqual> contentIndexes;
+		const Batch *firstComparable = nullptr;
 		size_t bytes = 0;
 		for (Batch &batch : work) {
 			const auto inserted = jobIndexes.try_emplace(&batch.packets, jobs.size());
 			if (inserted.second) {
-				jobs.emplace_back();
+				size_t batchBytes = 0;
 				for (const zend_string *packet : batch.packets) {
-					bytes += ZSTR_LEN(packet);
+					batchBytes += ZSTR_LEN(packet);
+				}
+				size_t jobIndex = jobs.size();
+				// Skip content indexing for known identity matches, large buffers and batches too small to compress.
+				if (work.size() > 1 && !neverCompress && batchBytes <= MAX_CONTENT_MATCH_BYTES &&
+					batch.packets.size() <= MAX_CONTENT_MATCH_PACKETS &&
+					static_cast<zend_long>(batchBytes + batch.packets.size() * 5) >= threshold) {
+					if (firstComparable == nullptr) {
+						firstComparable = &batch;
+					} else {
+						if (contentIndexes.empty()) {
+							contentIndexes.reserve(work.size());
+							contentIndexes.emplace(&firstComparable->packets, firstComparable->jobIndex);
+						}
+						jobIndex = contentIndexes.try_emplace(&batch.packets, jobIndex).first->second;
+					}
+				}
+				inserted.first->second = jobIndex;
+				if (jobIndex == jobs.size()) {
+					jobs.emplace_back();
+					jobs.back().source = &batch;
+					bytes += batchBytes;
 				}
 			}
 			batch.jobIndex = inserted.first->second;
 			Job &job = jobs[batch.jobIndex];
-			job.source = &batch;
 			if (batch.encryptor != nullptr) {
 				job.hasEncryptor = true;
 			}
